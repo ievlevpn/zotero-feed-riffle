@@ -3378,22 +3378,27 @@ function build(w) {
 
 	// Ranges are an optimisation, so they are never the reason a page fails to
 	// appear: if one does not answer quickly the file is read whole instead.
+	const wholeDoc = async (pdf, path) => pdf.getDocument({
+		data: await readWhole(path), isEvalSupported: false,
+	}).promise;
+
 	async function openDoc(pdf, path, size) {
-		const whole = async () => pdf.getDocument({
-			data: await readWhole(path), isEvalSupported: false,
-		}).promise;
+		const whole = async () => ({ file: await wholeDoc(pdf, path), ranged: false });
 		if (!(size > 256 * 1024) || typeof IOUtils === "undefined") return whole();
 		const task = pdf.getDocument({
 			range: await rangeSource(pdf, path, size), isEvalSupported: false,
 		});
 		let timer = null;
 		try {
-			return await Promise.race([
-				task.promise,
-				new Promise((_, no) => {
-					timer = w.setTimeout(() => no(new Error("ranged read timed out")), 6000);
-				}),
-			]);
+			return {
+				file: await Promise.race([
+					task.promise,
+					new Promise((_, no) => {
+						timer = w.setTimeout(() => no(new Error("ranged read timed out")), 6000);
+					}),
+				]),
+				ranged: true,
+			};
 		}
 		catch (e) {
 			oops(e);
@@ -3403,25 +3408,59 @@ function build(w) {
 		finally { if (timer) w.clearTimeout(timer); }
 	}
 
+	// Did anything actually land on it? pdf.js swallows an error inside a
+	// content stream by design — stopAtErrors is off — so a glyph it could not
+	// build, or a stream it could not read, resolves the render and leaves the
+	// paper white. Sampled through a small copy rather than read pixel by
+	// pixel: one downscale and one readback, whatever the page's size, and ink
+	// anywhere on the page survives being averaged into a 128th of it.
+	const hasInk = (canvas) => safe(() => {
+		const small = doc.createElement("canvas");
+		small.width = small.height = 128;
+		const c = small.getContext("2d", { willReadFrequently: true });
+		c.drawImage(canvas, 0, 0, 128, 128);
+		const px = c.getImageData(0, 0, 128, 128).data;
+		for (let i = 0; i < px.length; i += 4) {
+			if (px[i + 3] > 8 && (px[i] < 250 || px[i + 1] < 250 || px[i + 2] < 250)) return true;
+		}
+		return false;
+	// Unreadable for any other reason — a tainted canvas, no 2d context — is
+	// not evidence of a blank page, and retrying for ever would be worse.
+	}, true);
+
 	async function renderPage(att, canvas, width) {
 		const path = await att.getFilePathAsync();
 		if (!path) throw new Error("the file has not been downloaded");
 		const pdf = await loadPDFJS();
 		const size = typeof IOUtils !== "undefined"
 			&& await IOUtils.stat(path).then((st) => st.size).catch(() => 0);
-		const file = await openDoc(pdf, path, size);
-		try {
-			const page = await file.getPage(1);
-			const unit = page.getViewport({ scale: 1 });
-			// Fit the card's column, then draw at the screen's own resolution so
-			// the type is as sharp as the rest of the card.
-			const scale = (width / unit.width) * (w.devicePixelRatio || 1);
-			const view = page.getViewport({ scale: Math.max(0.2, Math.min(6, scale)) });
-			canvas.width = Math.round(view.width);
-			canvas.height = Math.round(view.height);
-			await page.render({ canvasContext: canvas.getContext("2d"), viewport: view }).promise;
+		const paint = async (file) => {
+			try {
+				const page = await file.getPage(1);
+				const unit = page.getViewport({ scale: 1 });
+				// Fit the card's column, then draw at the screen's own resolution
+				// so the type is as sharp as the rest of the card.
+				const scale = (width / unit.width) * (w.devicePixelRatio || 1);
+				const view = page.getViewport({ scale: Math.max(0.2, Math.min(6, scale)) });
+				canvas.width = Math.round(view.width);
+				canvas.height = Math.round(view.height);
+				await page.render({ canvasContext: canvas.getContext("2d"), viewport: view }).promise;
+			}
+			finally { safe(() => file.destroy()); }
+		};
+
+		const got = await openDoc(pdf, path, size);
+		await paint(got.file);
+		if (hasInk(canvas)) return;
+		// Nothing drew. Reading in pieces is the only thing the attempt did that
+		// reading the file whole does not, so that is the thing to take away
+		// before giving up — and a second blank is worth saying out loud rather
+		// than leaving a white rectangle that looks like a blank page.
+		if (got.ranged) {
+			await paint(await wholeDoc(pdf, path));
+			if (hasInk(canvas)) return;
 		}
-		finally { safe(() => file.destroy()); }
+		throw new Error("the page drew blank");
 	}
 
 	function previewNode(att) {
@@ -3444,7 +3483,13 @@ function build(w) {
 			if (previewAtt === mine) box.classList.add("ready");
 		}).catch((e) => {
 			oops(e);
-			note.textContent = "Could not draw the page: " + ((e && e.message) || String(e));
+			const why = (e && e.message) || String(e);
+			// A page that drew nothing is not an error you can act on, and the
+			// white rectangle it leaves looks exactly like a blank first page.
+			// Say which it is.
+			note.textContent = why === "the page drew blank"
+				? "This page came out blank, twice — o opens the file."
+				: "Could not draw the page: " + why;
 		}).then(() => w.clearTimeout(late));
 		return box;
 	}

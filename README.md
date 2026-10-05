@@ -230,6 +230,13 @@ other way round for every card from there on — pages by default, and
 for a page and not before: a plugin you never press <kbd>p</kbd> in should not
 pay for a megabyte of module.
 
+A page that draws nothing is checked for rather than shown: pdf.js resolves a
+render even when it could not build a glyph or read a stream, which leaves white
+paper that looks exactly like a blank first page. The canvas is sampled through a
+small copy, and a page with no ink on it is drawn again from the whole file —
+reading in pieces being the only thing the first attempt did that the second does
+not. Blank twice is said on the card rather than shown as white.
+
 <kbd>s</kbd> takes in what is filed below the collection as well, so a parent
 with six subcollections deals one deck rather than seven; the header says
 *+ subcollections* while it does. It starts from Zotero's own *Show Items from
