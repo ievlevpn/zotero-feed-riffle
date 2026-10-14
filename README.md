@@ -67,7 +67,11 @@ record — so the panel asks what to do with the old one and tells you what it i
 worth: *"Already in your library — filing adds a second item. The old one holds
 2 notes and 14 annotations. Ctrl+D trashes it."* <kbd>Ctrl</kbd>+<kbd>D</kbd>
 toggles; the default is to keep both. Trashing means Zotero's trash, so nothing
-is destroyed and <kbd>u</kbd> puts it straight back.
+is destroyed and <kbd>u</kbd> puts it straight back. The old item's notes don't
+go with it: they move onto the new item first. Its annotations do go to the
+trash, since they belong to the old PDF and are pinned to positions on its
+pages. (A note can't change library, so if you file into a different library
+than the old copy's, the notes stay with the old item in the trash.)
 
 The collections the old copy is in are hoisted to the top of the picker, marked
 *already in* — usually where the new version belongs too.

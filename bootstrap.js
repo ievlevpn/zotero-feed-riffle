@@ -445,6 +445,21 @@ function heldPhrase(notes, annots) {
 	return bits.join(" and ") || "nothing of yours";
 }
 
+// What trashing the old copy actually costs. Its notes are yours and stand on
+// their own, so they move onto the new item rather than going down with the
+// old one. Annotations do not: they hang off the old PDF, pinned to positions
+// on its pages, and the new version's PDF is a different file — so they stay
+// with the old item, in the trash, where undo or Zotero's own trash can still
+// reach them. Exported for test.js.
+function oldFate(notes, annots) {
+	const bits = [];
+	if (notes) bits.push("its " + notes + (notes === 1 ? " note moves" : " notes move")
+		+ " to the new one");
+	if (annots) bits.push("its " + annots + (annots === 1 ? " annotation goes" : " annotations go")
+		+ " to the trash with it");
+	return bits.join(", ") || "it holds nothing of yours";
+}
+
 // arXiv puts a routing header on every abstract:
 //   "arXiv:2506.13429v2 Announce Type: replace \nAbstract: <the actual text>"
 // The announce type is worth a glance (a revision of something you already
@@ -1637,10 +1652,22 @@ async function keep(feedItem, collectionID, tags, note, dropOld) {
 	// The copy you already had, when you said to let it go. Zotero's trash, not
 	// erased: it keeps everything it held, undo brings it straight back, and
 	// Zotero empties the trash on its own schedule if you never look again.
+	// Its notes come across first (see oldFate), so the trash takes only what
+	// cannot follow.
+	// ponytail: a note cannot change library, so filing into a group library
+	// leaves the notes on the old item, in the trash; the flash says so.
 	let trashed = null;
+	const moved = [];
 	if (dropOld && copy) {
 		const old = await Zotero.Items.getAsync(copy.id);
 		if (old) {
+			if (old.libraryID === libraryID) {
+				for (const n of await itemNotes(old)) {
+					n.parentItemID = item.id;
+					await n.saveTx();
+					moved.push(n);
+				}
+			}
 			old.deleted = true;
 			await old.saveTx();
 			trashed = old;
@@ -1663,7 +1690,8 @@ async function keep(feedItem, collectionID, tags, note, dropOld) {
 	// cross-listed paper turns up twice in one sitting often enough, and the
 	// newest copy is the one a second card should be pointed at.
 	const keys = refKeys(item.getField("DOI"), item.getField("url"));
-	const entry = { id: item.id, colls: new Set([collectionID]), notes: 0, annots: 0 };
+	const entry = { id: item.id, colls: new Set([collectionID]),
+		notes: moved.length + (note ? 1 : 0), annots: 0 };
 	for (const k of keys) libKeys.set(k, entry);
 
 	// Only this filing knows what it did, so it hands undo the way back.
@@ -1672,6 +1700,12 @@ async function keep(feedItem, collectionID, tags, note, dropOld) {
 		revert: async () => {
 			// The download may still be in flight; take it back when it lands.
 			if (filePromise) filePromise.then((att) => att && att.eraseTx()).catch(oops);
+			// The moved notes go home before the new item is erased, or the
+			// erase would take them with it.
+			for (const n of moved) {
+				n.parentItemID = trashed.id;
+				await n.saveTx();
+			}
 			const it = await Zotero.Items.getAsync(item.id);
 			if (it) await it.eraseTx(); // takes the note and the PDF with it
 			if (trashed) {
@@ -1681,7 +1715,8 @@ async function keep(feedItem, collectionID, tags, note, dropOld) {
 			for (const k of keys) { if (copy) libKeys.set(k, copy); else libKeys.delete(k); }
 		},
 	});
-	return !!trashed;
+	return { trashed: !!trashed, moved: moved.length, stayed: trashed && !moved.length
+		? copy.notes : 0 };
 }
 
 // Zotero paints a handful of tags a colour of their own and puts them ahead of
@@ -4022,8 +4057,11 @@ function build(w) {
 			statTick();
 			step("right");
 			guard(keep(item, c.id, tags, note, dropOld)
-				.then((dropped) =>
-					flash("→ " + c.path + (dropped ? " (old one trashed)" : ""))))
+				.then((r) => flash("→ " + c.path + (!r.trashed ? ""
+					: r.moved ? " (old one trashed, " + r.moved + (r.moved === 1 ? " note" : " notes")
+						+ " moved)"
+					: r.stayed ? " (old one trashed with its notes — another library)"
+					: " (old one trashed)"))))
 				.catch((e) => stepBack(e, "Save"));
 		},
 	};
@@ -4156,7 +4194,7 @@ function build(w) {
 
 		const choices = [
 			{ label: "Keep both — file the new version alongside", drop: false },
-			{ label: "Trash the old one — it holds " + held, drop: true },
+			{ label: "Trash the old one — " + oldFate(copy.notes, copy.annots), drop: true },
 		];
 		let sel = 0;
 		const drop = el(doc, "div", "drop");
@@ -4219,8 +4257,8 @@ function build(w) {
 		// A reminder of what you just chose, where you can still change your
 		// mind with Escape.
 		const dupeLine = copy ? el(doc, "div", "dupe", dropOld
-			? "The old item (" + heldPhrase(copy.notes, copy.annots)
-				+ ") goes to the trash when this is filed."
+			? "The old item goes to the trash when this is filed — "
+				+ oldFate(copy.notes, copy.annots) + "."
 			: "Keeping the old item (" + heldPhrase(copy.notes, copy.annots)
 				+ ") — this files a second one.") : null;
 
@@ -5094,7 +5132,7 @@ if (typeof module !== "undefined") {
 	module.exports = { score, rank, deLatex, splitAbstract, authorLine, shortDate,
 		splitTags, splitMath, typography, paragraphs, abstractNode, unparse, unparserError, splitLinks, looksMarkup,
 		looksLikeMath, normalizeColor, normalizeTex, refKeys, markClassMath, foldLibraryRows,
-		heldPhrase, importerCut, imgMath, fmtSpan, summaryLine, deckLine, seenLine, randomAhead,
+		heldPhrase, oldFate, importerCut, imgMath, fmtSpan, summaryLine, deckLine, seenLine, randomAhead,
 		prefOn, copyChoices, makeKey, eatsTail, deckRows, isDeckHere, deckSift, deckKind, parseGroups, writeGroups, toggleGroup, linkKey, indexEntry, rereadSet, setReread,
 		noteHTML, inlineNote, bankTime, endSitting, stat, statReset };
 }

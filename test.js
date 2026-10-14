@@ -1,7 +1,7 @@
 // Self-check: node test.js  (exits non-zero on failure)
 const assert = require("assert");
 const { score, rank, deLatex, splitAbstract, authorLine, shortDate, splitTags,
-	foldLibraryRows, heldPhrase, importerCut, imgMath, fmtSpan,
+	foldLibraryRows, heldPhrase, oldFate, importerCut, imgMath, fmtSpan,
 	summaryLine, deckLine, seenLine, randomAhead, prefOn, copyChoices, makeKey, noteHTML, bankTime, endSitting, stat, statReset, eatsTail, deckRows, isDeckHere, deckSift, deckKind, parseGroups, writeGroups, toggleGroup, linkKey, indexEntry, rereadSet, setReread } = require("./bootstrap.js");
 
 // --- fuzzy scoring: lower is better, word starts are cheap -----------------
@@ -323,6 +323,13 @@ assert.strictEqual(heldPhrase(1, 1), "1 note and 1 annotation", "singulars");
 assert.strictEqual(heldPhrase(0, 3), "3 annotations", "no empty half");
 assert.strictEqual(heldPhrase(0, 0), "nothing of yours",
 	"the case where trashing it is the obvious answer");
+
+// --- oldFate: what trashing the old copy costs — notes follow, highlights don't
+assert.strictEqual(oldFate(2, 14),
+	"its 2 notes move to the new one, its 14 annotations go to the trash with it");
+assert.strictEqual(oldFate(1, 0), "its 1 note moves to the new one", "singular, notes alone");
+assert.strictEqual(oldFate(0, 1), "its 1 annotation goes to the trash with it");
+assert.strictEqual(oldFate(0, 0), "it holds nothing of yours");
 
 // --- one token that runs two words together, either way round -------------
 // "stochrough" always worked: a plain scan reads left to right. "roughstoch"
