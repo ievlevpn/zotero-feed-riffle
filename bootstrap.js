@@ -51,8 +51,27 @@ const AHEAD = 25;   // items hydrated ahead of the cursor
 const BEHIND = 50;  // and kept behind it, so undo does not have to refetch
 // A formula longer than this is not a formula: a delimiter was mis-detected and
 // the run has swallowed prose. Setting a paragraph as one equation reads far
-// worse than leaving it as the text it is.
+// worse than leaving it as the text it is. A bare \begin{...}...\end{...} block
+// can legitimately be longer (multi-line alignments), but still needs a ceiling
+// so a malformed multi-page environment cannot choke KaTeX.
 const MATH_CAP = 400;
+const ENV_MATH_CAP = 4000;
+const KATEX_CACHE_MAX = 256; // bounded LRU for rendered formula HTML
+// Normal abstracts carry a handful of formulas and render synchronously with no
+// flicker. Long math blog posts or notes can carry hundreds; past this threshold
+// the rest are time-sliced across animation frames so the window stays live.
+const MATH_SYNC_CAP = 25;
+const MATH_FRAME_MS = 10;
+// Full-file RAM fallback for pdf.js when ranged reads fail or draw blank. Past
+// this size reading the whole PDF into memory risks OOMing Zotero.
+const WHOLE_PDF_CAP = 40 * 1024 * 1024;
+const PREVIEW_DEBOUNCE_MS = 100; // debounce rapid card flipping in Pages mode
+const PREVIEW_RAPID_MS = 180;    // two cards closer than this count as rapid
+const UNDO_CAP = 150;            // bound retained closures in undoStack
+const REFRESH_CONCURRENCY = 4;   // feeds refreshed in parallel on R
+const SAVE_CHUNK = 25;           // items per DB transaction on bulk reread
+const DEBOUNCE_ROWS = 400;       // dropdown size above which input debounces
+const DEBOUNCE_MS = 60;
 const DROP_CAP = 60; // rows drawn in a picker dropdown
 // Esc stops riffling with cards still in the deck, so the card the keys would
 // act on is real — and out of sight behind the summary. Only the keys that
@@ -64,15 +83,17 @@ const END_KEYS = new Set(["Escape", "Enter", "ArrowUp", "ArrowDown", " ",
 let menuID = null;
 let feedMenuID = null;
 let win = null;        // the one riffle window
+let abortPreview = null; // cancels any in-flight pdf.js preview task
 
 let ids = [];          // unread feed item ids, newest first
 let cursor = 0;        // index into ids of the card on screen
 let startAt = null;    // itemID the next deal should open on, rather than the top
 let total = 0;         // ids.length when the window opened, for the counter
 const cache = new Map(); // itemID → Zotero.Item, filled a window at a time
-let colls = [];        // [{ id, path }] every collection you can file into
+let colls = [];        // [{ id, path, _norm }] every collection you can file into
 let collRows = [];     // the same, with counts, for the picker on a collection deck
 let allTags = [];      // every tag name in the library, for the tag picker
+let tagPool = [];      // [{ name, _norm }] pre-normalized once per reload
 let undoStack = [];    // {id, revert} — revert absent for a discard or a skip
 let deckTitles = null; // itemID → title for the whole deck, read on the first g
 let scopeLib = null;   // feed libraryID to riffle, or null for every feed
@@ -176,7 +197,8 @@ function safe(fn, fallback) {
 
 // Lowercase and fold accents the way Zotero's own filters do.
 function norm(s) {
-	const f = typeof Zotero !== "undefined" && Zotero.Utilities.Internal.normalizeForSearch;
+	const f = typeof Zotero !== "undefined" && Zotero.Utilities && Zotero.Utilities.Internal
+		&& Zotero.Utilities.Internal.normalizeForSearch;
 	return f ? f(s) : s.toLowerCase(); // plain lowercase under node (test.js)
 }
 
@@ -258,16 +280,72 @@ function score(q, name) {
 
 // Rank `items` (objects with a `path` or plain strings) against the query.
 // An empty query keeps the given order, which is how the last-used collection
-// stays on top until you type.
-function rank(q, items, key = (x) => x) {
+// stays on top until you type. Callers with a large list pass `normKey` pointing
+// at a pre-normalized string so typing does not re-normalize every row per keystroke.
+function rank(q, items, key = (x) => x, normKey = (x) => norm(key(x))) {
 	const nq = norm(q.trim());
 	if (!nq) return items.slice(0, DROP_CAP);
 	return items
-		.map((x) => [score(nq, norm(key(x))), x])
+		.map((x) => [score(nq, normKey(x)), x])
 		.filter(([s]) => s !== null)
 		.sort((a, b) => a[0] - b[0] || key(a[1]).localeCompare(key(b[1])))
 		.slice(0, DROP_CAP)
 		.map(([, x]) => x);
+}
+
+// Small bounded LRU cache backed by Map insertion order. Exported for test.js.
+function makeLRU(cap) {
+	const map = new Map();
+	return {
+		get(k) {
+			if (!map.has(k)) return undefined;
+			const v = map.get(k);
+			map.delete(k);
+			map.set(k, v);
+			return v;
+		},
+		set(k, v) {
+			if (map.has(k)) map.delete(k);
+			else if (map.size >= cap) map.delete(map.keys().next().value);
+			map.set(k, v);
+		},
+		clear() { map.clear(); },
+		get size() { return map.size; },
+	};
+}
+
+// Guard the whole-file RAM fallback for pdf.js. Exported for test.js.
+const canReadWholePDF = (size) => !(size > WHOLE_PDF_CAP);
+
+// Append to the undo stack while keeping retained revert closures bounded.
+// Exported for test.js.
+function pushUndo(stack, entry, cap = UNDO_CAP) {
+	stack.push(entry);
+	if (stack.length > cap) stack.splice(0, stack.length - cap);
+	return stack;
+}
+
+// Slice a list into fixed-size chunks for batched SQL queries or transactions.
+// Exported for test.js.
+function chunked(items, size) {
+	const out = [];
+	for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+	return out;
+}
+
+// Run an async worker over `items` with at most `limit` in flight at once.
+// Exported for test.js.
+async function runPool(items, limit, fn) {
+	if (!items.length) return;
+	const cap = Math.max(1, Math.min(limit, items.length));
+	let next = 0;
+	const worker = async () => {
+		while (next < items.length) {
+			const i = next++;
+			await fn(items[i], i);
+		}
+	};
+	await Promise.all(Array.from({ length: cap }, worker));
 }
 
 // Feed metadata comes straight off the wire, so author names still carry the
@@ -604,9 +682,26 @@ function liftTag(frag) {
 	});
 }
 
+// One DOMParser per window, reused across every formula and HTML snippet so a
+// math-heavy post does not allocate hundreds of parser instances. WeakMap keys
+// by the window, so closing it frees the parser automatically.
+const parsers = new WeakMap();
+function docParser(doc) {
+	const view = doc && doc.defaultView;
+	if (!view || !view.DOMParser) return null;
+	let p = parsers.get(view);
+	if (!p) {
+		p = new view.DOMParser();
+		parsers.set(view, p);
+	}
+	return p;
+}
+
 function katexFragment(doc, html) {
 	return safe(() => {
-		const parsed = new doc.defaultView.DOMParser().parseFromString(html, "text/html");
+		const p = docParser(doc);
+		if (!p) return null;
+		const parsed = p.parseFromString(html, "text/html");
 		const frag = doc.createDocumentFragment();
 		for (const n of [...parsed.body.childNodes]) frag.append(doc.importNode(n, true));
 		return frag;
@@ -638,17 +733,31 @@ function normalizeTex(tex) {
 	return normalizeColor(tex).replace(/(?<!\\)#(?![0-9A-Fa-f]{3,8}\b|\d)/g, "\\#");
 }
 
+// Cache KaTeX's rendered HTML strings across repeated symbols ($x$, $\mathbb{R}$,
+// etc.) in long posts and across cards in a sitting.
+const katexCache = makeLRU(KATEX_CACHE_MAX);
+
+function renderMathHTML(tex, display) {
+	if (!katexLib) return null;
+	const key = (display ? "D\u0000" : "I\u0000") + tex;
+	const hit = katexCache.get(key);
+	if (hit !== undefined) return hit;
+	// throwOnError keeps one bad formula from taking out the card: KaTeX
+	// renders what it can and marks the rest. trust:false refuses \href and
+	// friends — this is a feed, and it does not get to inject links.
+	// KaTeX's own \color stays a switch, as LaTeX specifies; normalizeTex
+	// has already turned the argument form into \textcolor above.
+	const html = safe(() => katexLib.renderToString(normalizeTex(tex), {
+		displayMode: !!display, throwOnError: false, strict: false, trust: false,
+	}), null);
+	if (html) katexCache.set(key, html);
+	return html;
+}
+
 // One formula, typeset into `parent`.
 function mathInto(doc, parent, tex, display) {
 	if (katexLib) {
-		// throwOnError keeps one bad formula from taking out the card: KaTeX
-		// renders what it can and marks the rest. trust:false refuses \href and
-		// friends — this is a feed, and it does not get to inject links.
-		// KaTeX's own \color stays a switch, as LaTeX specifies; normalizeTex
-		// has already turned the argument form into \textcolor above.
-		const html = safe(() => katexLib.renderToString(normalizeTex(tex), {
-			displayMode: !!display, throwOnError: false, strict: false, trust: false,
-		}), null);
+		const html = renderMathHTML(tex, display);
 		const frag = html && katexFragment(doc, html);
 		if (frag) { liftTag(frag); parent.append(frag); return; }
 	}
@@ -682,10 +791,10 @@ const eatsTail = (s) => {
 };
 
 function parseHTML(doc, raw) {
-	const view = doc.defaultView;
+	const p = docParser(doc);
 	const s = String(raw || "");
-	if (!view || !view.DOMParser || !/[<&]/.test(s) || eatsTail(s)) return null;
-	return safe(() => new view.DOMParser().parseFromString(s, "text/html"), null);
+	if (!p || !/[<&]/.test(s) || eatsTail(s)) return null;
+	return safe(() => p.parseFromString(s, "text/html"), null);
 }
 
 // The inverse of what the importer did. In a plain-text feed nothing was ever
@@ -822,9 +931,10 @@ const ENVS = /^\\begin\{(align|alignat|equation|eqnarray|gather|multline|split|f
 
 // The length cap is there to catch a delimiter that never closed and swallowed
 // the paragraph. An environment cannot do that — it was taken only because its
-// own \end was found — so it is allowed to be as long as it is.
+// own \end was found — so it gets a higher ceiling, still bounded so a malformed
+// multi-page block cannot choke KaTeX. Exported for test.js.
 function fitsAsMath(tex) {
-	return tex.length <= MATH_CAP || ENVS.test(tex);
+	return tex.length <= MATH_CAP || (ENVS.test(tex) && tex.length <= ENV_MATH_CAP);
 }
 
 function splitMath(text) {
@@ -1090,26 +1200,28 @@ async function loadIDs(scope) {
 }
 
 // The items of one collection, in the order the collections pane shows them:
-// what is in the collection itself, not what is filed below it, and regular
-// items only — an attachment or a note is not a card.
+// what is in the collection itself (plus subcollections when `deep` is on), and
+// regular items only — an attachment or a note is not a card. Read straight from
+// SQL so opening a large collection never hydrates every item's itemData upfront.
 async function loadCollectionIDs(collectionID) {
 	const c = safe(() => Zotero.Collections.get(collectionID), null);
 	if (!c) return [];
-	const from = [c];
+	const collIDs = new Set([c.id]);
 	if (deep) {
 		for (const d of safe(() => c.getDescendents(false, "collection"), [])) {
-			const sub = safe(() => Zotero.Collections.get(d.id), null);
-			if (sub) from.push(sub);
+			if (d && Number.isInteger(d.id)) collIDs.add(d.id);
 		}
 	}
-	// A set: an item filed in two of them is still one card.
-	const ids = [...new Set(from.flatMap((coll) => safe(() => coll.getChildItems(true), [])))];
-	const items = await Zotero.Items.getAsync(ids);
-	await Zotero.Items.loadDataTypes(items, ["itemData"]);
-	return items
-		.filter((i) => safe(() => i.isRegularItem() && !i.deleted, false))
-		.sort((a, b) => String(b.dateAdded || "").localeCompare(String(a.dateAdded || "")))
-		.map((i) => i.id);
+	const list = [...collIDs].map((n) => Number(n) | 0).filter((n) => n > 0);
+	if (!list.length) return [];
+	const sql = "SELECT i.itemID FROM items i "
+		+ "WHERE i.itemID IN (SELECT itemID FROM collectionItems WHERE collectionID IN ("
+		+ list.join(",") + ")) "
+		+ "AND i.itemTypeID NOT IN (SELECT itemTypeID FROM itemTypes "
+		+ "WHERE typeName IN ('attachment','note','annotation')) "
+		+ "AND i.itemID NOT IN (SELECT itemID FROM deletedItems) "
+		+ "ORDER BY i.dateAdded DESC, i.itemID DESC";
+	return (await Zotero.DB.columnQueryAsync(sql)) || [];
 }
 
 // Keep a window of items loaded around the cursor. Called on every advance;
@@ -1198,9 +1310,8 @@ const isDeckHere = (r, feed, here, hereGroup) => (r.group
 const feedDocs = new Map(); // libraryID → Promise<Document>, one fetch a sitting
 
 function parseFeed(doc, text) {
-	const view = doc.defaultView;
-	if (!view || !view.DOMParser || !String(text || "").trim()) return null;
-	const p = new view.DOMParser();
+	const p = docParser(doc);
+	if (!p || !String(text || "").trim()) return null;
 	const xml = safe(() => p.parseFromString(text, "text/xml"), null);
 	if (xml && !xml.querySelector("parsererror")) return xml;
 	return safe(() => p.parseFromString(text, "text/html"), null);
@@ -1384,31 +1495,61 @@ const groupLibs = (name) => (groupRows().find((r) => r.id === name) || {}).libs 
 // document already fetched. A feed carries only its most recent entries while
 // Zotero's copy of it accumulates, so an item the feed has forgotten is left
 // exactly as it is and counted — replacing it with nothing would be the worse
-// answer to a question nobody asked.
+// answer to a question nobody asked. Fields are read via SQL first so we neither
+// hydrate the whole deck nor trip UnloadedDataException on uncached items; only
+// the items whose abstract actually changed are hydrated and saved, in chunks.
 async function refetchDeck(doc, libraryID, deckIDs) {
 	const by = await fetchFeed(doc, libraryID);
 	if (!by || !by.size) return null;
-	const all = (await Zotero.Items.getAsync(deckIDs)) || [];
-	const mine = all.filter((it) => it && it.libraryID === libraryID);
-	const fixed = [];
+	const byItem = new Map();
+	for (const part of chunked(deckIDs, 500)) {
+		const sql = "SELECT i.itemID AS id, f.fieldName AS field, v.value AS value "
+			+ "FROM items i "
+			+ "LEFT JOIN itemData d ON d.itemID = i.itemID AND d.fieldID IN ("
+			+ "SELECT fieldID FROM fields WHERE fieldName IN ('url','title','abstractNote')) "
+			+ "LEFT JOIN fields f ON f.fieldID = d.fieldID "
+			+ "LEFT JOIN itemDataValues v ON v.valueID = d.valueID "
+			+ "WHERE i.libraryID = ? AND i.itemID IN ("
+			+ part.map((n) => Number(n) | 0).join(",") + ")";
+		for (const r of (await Zotero.DB.queryAsync(sql, [libraryID])) || []) {
+			let rec = byItem.get(r.id);
+			if (!rec) byItem.set(r.id, rec = { url: "", title: "", abstractNote: "" });
+			if (r.field) rec[r.field] = r.value || "";
+		}
+	}
+	const updates = new Map();
 	let gone = 0;
-	for (const it of mine) {
-		const entry = indexEntry(by, safe(() => it.getField("url"), ""),
-			safe(() => it.getField("title"), ""));
+	for (const [id, rec] of byItem) {
+		const entry = indexEntry(by, rec.url, rec.title);
 		const body = entry ? entryBody(entry) : "";
 		if (!body) { gone++; continue; }
-		if (body === safe(() => it.getField("abstractNote"), "")) continue;
-		safe(() => it.setField("abstractNote", body));
-		fixed.push(it);
+		if (body === rec.abstractNote) continue;
+		updates.set(id, body);
 	}
-	// One transaction for the lot: a feed's worth of saveTx() is a feed's worth
-	// of transactions, and the deck is held while they run.
-	if (fixed.length) {
-		await Zotero.DB.executeTransaction(async () => {
-			for (const it of fixed) await it.save();
-		});
+	let read = 0;
+	if (updates.size) {
+		const items = (await Zotero.Items.getAsync([...updates.keys()])) || [];
+		if (items.length) {
+			await Zotero.Items.loadDataTypes(items, ["itemData"]);
+			const fixed = [];
+			for (const it of items) {
+				if (!it) continue;
+				const body = updates.get(it.id);
+				if (body === undefined) continue;
+				safe(() => it.setField("abstractNote", body));
+				fixed.push(it);
+			}
+			// Chunk transactions so a large reread neither creates one transaction
+			// per item nor holds Zotero's SQLite lock for seconds at a time.
+			for (const batch of chunked(fixed, SAVE_CHUNK)) {
+				await Zotero.DB.executeTransaction(async () => {
+					for (const it of batch) await it.save();
+				});
+			}
+			read = fixed.length;
+		}
 	}
-	return { read: fixed.length, gone, seen: mine.length };
+	return { read, gone, seen: byItem.size };
 }
 
 // Zotero's own Refresh Feed, from the deck rather than from the collections
@@ -1421,16 +1562,17 @@ async function refreshFeeds(scope) {
 	const libs = Array.isArray(scope) ? scope : (scope ? [scope] : []);
 	const named = libs.map((id) => safe(() => Zotero.Feeds.get(id), null)).filter(Boolean);
 	if (named.length) {
-		await Promise.all(named.map((f) => Promise.resolve(safe(() => f.updateFeed()))
-			.catch(oops)));
+		await runPool(named, REFRESH_CONCURRENCY,
+			(f) => Promise.resolve(safe(() => f.updateFeed())).catch(oops));
 		return true;
 	}
 	if (libs.length) return false;
 	const all = safe(() => Zotero.Feeds.getAll(), []) || [];
 	if (!all.length) return false;
-	// One that is down should not take the rest with it.
-	await Promise.all(all.map((f) => Promise.resolve(safe(() => f.updateFeed()))
-		.catch(oops)));
+	// Bounded concurrency so "All feeds" does not stampede the network or DB,
+	// and one feed that is down does not take the rest with it.
+	await runPool(all, REFRESH_CONCURRENCY,
+		(f) => Promise.resolve(safe(() => f.updateFeed())).catch(oops));
 	return true;
 }
 
@@ -1440,8 +1582,13 @@ async function refreshFeeds(scope) {
 // has to be drawn again. Returns how many cards changed.
 async function autoReread(doc, deckIDs) {
 	if (!deckIDs.length || !rereadSet().size) return 0;
-	const all = (await Zotero.Items.getAsync(deckIDs)) || [];
-	const libs = [...new Set(all.map((i) => i && i.libraryID).filter(Boolean))].filter(rereads);
+	const libSet = new Set();
+	for (const part of chunked(deckIDs, 500)) {
+		const sql = "SELECT DISTINCT libraryID FROM items WHERE itemID IN ("
+			+ part.map((n) => Number(n) | 0).join(",") + ")";
+		for (const id of (await Zotero.DB.columnQueryAsync(sql)) || []) libSet.add(id);
+	}
+	const libs = [...libSet].filter(rereads);
 	let n = 0;
 	for (const lib of libs) {
 		const got = await refetchDeck(doc, lib, deckIDs).catch((e) => { oops(e); return null; });
@@ -1459,7 +1606,7 @@ function flatCollections() {
 	for (const lib of libs) {
 		const walk = (c, prefix) => {
 			const path = prefix ? prefix + " / " + c.name : c.name;
-			out.push({ id: c.id, path });
+			out.push({ id: c.id, path, _norm: norm(path) });
 			for (const kid of safe(() => c.getChildCollections(), [])) walk(kid, path);
 		};
 		// A library name only earns a place in the path when there are several.
@@ -1473,20 +1620,32 @@ function flatCollections() {
 // carrying the collections that copy sits in — those are the collections worth
 // offering first when the card turns out to be something you already have. A
 // few thousand rows, so it is read once and matched in memory rather than
-// queried per card.
+// queried per card. Note and annotation counts are pre-aggregated once per
+// parent item instead of correlated per (item, field, collection) row.
 async function loadLibraryKeys() {
 	const sql = "SELECT i.itemID AS itemID, v.value AS value, ci.collectionID AS collectionID, "
-		// What the old copy is worth keeping for, if a revision turns up.
-		+ "(SELECT COUNT(*) FROM itemNotes n WHERE n.parentItemID = i.itemID "
-		+ "AND n.itemID NOT IN (SELECT itemID FROM deletedItems)) AS notes, "
-		+ "(SELECT COUNT(*) FROM itemAnnotations an "
-		+ "JOIN itemAttachments ia ON ia.itemID = an.parentItemID "
-		+ "WHERE ia.parentItemID = i.itemID "
-		+ "AND an.itemID NOT IN (SELECT itemID FROM deletedItems)) AS annots "
+		+ "COALESCE(nc.notes, 0) AS notes, "
+		+ "COALESCE(ac.annots, 0) AS annots "
 		+ "FROM itemData d "
 		+ "JOIN itemDataValues v ON v.valueID = d.valueID "
 		+ "JOIN items i ON i.itemID = d.itemID "
 		+ "LEFT JOIN collectionItems ci ON ci.itemID = i.itemID "
+		// What the old copy is worth keeping for, if a revision turns up.
+		+ "LEFT JOIN ("
+		+ "SELECT n.parentItemID AS parentItemID, COUNT(*) AS notes "
+		+ "FROM itemNotes n "
+		+ "LEFT JOIN deletedItems dn ON dn.itemID = n.itemID "
+		+ "WHERE n.parentItemID IS NOT NULL AND dn.itemID IS NULL "
+		+ "GROUP BY n.parentItemID"
+		+ ") nc ON nc.parentItemID = i.itemID "
+		+ "LEFT JOIN ("
+		+ "SELECT ia.parentItemID AS parentItemID, COUNT(*) AS annots "
+		+ "FROM itemAnnotations an "
+		+ "JOIN itemAttachments ia ON ia.itemID = an.parentItemID "
+		+ "LEFT JOIN deletedItems da ON da.itemID = an.itemID "
+		+ "WHERE ia.parentItemID IS NOT NULL AND da.itemID IS NULL "
+		+ "GROUP BY ia.parentItemID"
+		+ ") ac ON ac.parentItemID = i.itemID "
 		+ "WHERE d.fieldID IN (SELECT fieldID FROM fields WHERE fieldName IN ('DOI','url')) "
 		// A PDF attachment carries the paper's own URL in itemData, so without
 		// this the attachment wins the key: nothing to hoist (a child item is in
@@ -1567,7 +1726,7 @@ async function loadTags() {
 // what you did here and Zotero's feed cleanup reaps the item on its own clock.
 async function discard(item) {
 	await item.toggleRead(true);
-	undoStack.push({ id: item.id });
+	pushUndo(undoStack, { id: item.id });
 }
 
 // A typed note as Zotero stores it: one paragraph a line, and nothing in the
@@ -1695,7 +1854,7 @@ async function keep(feedItem, collectionID, tags, note, dropOld) {
 	for (const k of keys) libKeys.set(k, entry);
 
 	// Only this filing knows what it did, so it hands undo the way back.
-	undoStack.push({
+	pushUndo(undoStack, {
 		id: feedItem.id,
 		revert: async () => {
 			// The download may still be in flight; take it back when it lands.
@@ -2373,13 +2532,25 @@ function splitLinks(s) {
 	return out;
 }
 
-function inlineInto(doc, parent, text) {
+function inlineInto(doc, parent, text, batch) {
 	for (const run of splitMath(text)) {
 		// An over-long "math" run means an unbalanced delimiter, usually in an
 		// abstract the importer already mangled. Rendering it as math nests the
 		// rest of the paragraph inside a subscript, where MathML's scriptlevel
 		// shrinks it to unreadable. Falling back to prose is the honest failure.
-		if (run.math && fitsAsMath(run.text)) mathInto(doc, parent, run.text, run.display);
+		if (run.math && fitsAsMath(run.text)) {
+			if (batch && batch.count >= MATH_SYNC_CAP) {
+				// Past the synchronous budget: park a readable fallback span and
+				// let flushMath() upgrade it across animation frames.
+				const stub = el(doc, "span", "math-pending", typography(deLatex(run.text)));
+				parent.append(stub);
+				batch.deferred.push({ node: stub, tex: run.text, display: run.display });
+			}
+			else {
+				if (batch) batch.count++;
+				mathInto(doc, parent, run.text, run.display);
+			}
+		}
 		else {
 			for (const bit of splitLinks(run.text)) {
 				// The address goes in as it was written: it is not prose, and the
@@ -2391,6 +2562,32 @@ function inlineInto(doc, parent, text) {
 			}
 		}
 	}
+}
+
+// Upgrade deferred formulas across animation frames within a ~10ms budget per
+// frame. Never holds a `doc` across frames — reads `ownerDocument` from each
+// live placeholder node and bails the moment the card or note moves on.
+function flushMath(w, host, deferred, isAlive, onSlice) {
+	if (!deferred.length || !w || w.closed || !w.requestAnimationFrame) return;
+	let i = 0;
+	const step = () => {
+		if (i >= deferred.length || !win || win.closed || w.closed || !host.isConnected) return;
+		if (isAlive && !isAlive()) return;
+		const until = Date.now() + MATH_FRAME_MS;
+		while (i < deferred.length) {
+			const job = deferred[i++];
+			if (!job.node.isConnected) continue;
+			const d = job.node.ownerDocument;
+			if (!d) return;
+			const frag = d.createDocumentFragment();
+			mathInto(d, frag, job.tex, job.display);
+			job.node.replaceWith(frag);
+			if (Date.now() >= until) break;
+		}
+		if (onSlice) safe(onSlice);
+		if (i < deferred.length) safe(() => w.requestAnimationFrame(step));
+	};
+	safe(() => w.requestAnimationFrame(step));
 }
 
 // Feeds that really send HTML get it rendered, not flattened — but a feed is
@@ -2452,7 +2649,7 @@ const HIDDEN_TEXT = ".screen-reader-text, .sr-only, .visually-hidden";
 
 // Typeset the formulas inside already-parsed markup. Only text nodes are
 // touched, so the feed's own structure is left exactly as the sanitizer left it.
-function typesetInto(doc, root) {
+function typesetInto(doc, root, batch) {
 	const texts = [];
 	const walk = (n) => {
 		for (const c of n.childNodes) {
@@ -2467,7 +2664,7 @@ function typesetInto(doc, root) {
 	walk(root);
 	for (const t of texts) {
 		const frag = doc.createDocumentFragment();
-		inlineInto(doc, frag, t.nodeValue);
+		inlineInto(doc, frag, t.nodeValue, batch);
 		t.replaceWith(frag);
 	}
 }
@@ -2489,25 +2686,29 @@ function markClassMath(root) {
 }
 
 // The whole description, as an element.
-function abstractNode(doc, raw, baseURL) {
+function abstractNode(doc, raw, baseURL, isAlive, onSlice) {
 	const box = el(doc, "div", "abs");
 	raw = inlineImgMath(doc, raw);
+	const view = doc.defaultView;
+	const batch = view && view.requestAnimationFrame ? { count: 0, deferred: [] } : null;
 
 	const frag = looksMarkup(raw) ? sanitizedFragment(doc, raw, baseURL) : null;
 	if (frag && frag.querySelector && frag.querySelector(REAL_HTML)) {
 		for (const hidden of frag.querySelectorAll(HIDDEN_TEXT)) hidden.remove();
 		markClassMath(frag);
-		typesetInto(doc, frag);
+		typesetInto(doc, frag, batch);
 		box.append(frag);
+		if (batch && batch.deferred.length) flushMath(view, box, batch.deferred, isAlive, onSlice);
 		return box;
 	}
 
 	// Otherwise it was prose all along, and any markup in it is the importer's.
 	for (const t of paragraphs(sourceText(doc, raw))) {
 		const p = el(doc, "p");
-		inlineInto(doc, p, t);
+		inlineInto(doc, p, t, batch);
 		box.append(p);
 	}
+	if (batch && batch.deferred.length) flushMath(view, box, batch.deferred, isAlive, onSlice);
 	return box;
 }
 
@@ -2586,6 +2787,27 @@ function openGroup(name) {
 	return openWindow();
 }
 
+// Release every deck cache and in-flight preview when the riffle window closes
+// or the plugin shuts down, so closed sittings do not retain Zotero items,
+// parsed feed documents, or PDF tasks in memory.
+function clearSession() {
+	if (abortPreview) { safe(abortPreview); abortPreview = null; }
+	win = null;
+	ids = [];
+	cursor = 0;
+	total = 0;
+	cache.clear();
+	attachments.clear();
+	feedDocs.clear();
+	libKeys = new Map();
+	undoStack = [];
+	deckTitles = null;
+	colls = [];
+	collRows = [];
+	allTags = [];
+	tagPool = [];
+}
+
 function openWindow() {
 	const main = Zotero.getMainWindow();
 	if (!main) return;
@@ -2602,15 +2824,33 @@ function openWindow() {
 	closeOrphanWindows();
 	win = main.openDialog("about:blank", "feed-riffle", features(main));
 	if (!win) return;
-	// Only save geometry here. This fires for the *initial* about:blank document
-	// too, when the real one loads — nulling `win` from it killed the load.
+	const w = win;
+	// This fires for the *initial* transient about:blank document too, when the
+	// real one loads — nulling `win` unconditionally from it killed the load.
+	// Only tear down the session once the built document unloads, or on the next
+	// main-thread tick if the window closed before build() finished.
 	// Parked on the window so a later install can unhook this one.
-	safe(() => { if (win._riffleUnload) win.removeEventListener("unload", win._riffleUnload); });
-	win._riffleUnload = () => safe(() => { saveState(win); bankTime(); });
-	win.addEventListener("unload", win._riffleUnload);
+	safe(() => { if (w._riffleUnload) w.removeEventListener("unload", w._riffleUnload); });
+	w._riffleUnload = (e) => safe(() => {
+		saveState(w);
+		bankTime();
+		if (e && e.target && e.target === w._riffleDoc) {
+			if (win === w) clearSession();
+			return;
+		}
+		// Closed while still loading (before build() tagged _riffleDoc): wait a
+		// tick so the transient about:blank swap (where w.closed stays false) is
+		// told apart from an actual window close.
+		if (typeof Services !== "undefined" && Services.tm) {
+			Services.tm.dispatchToMainThread(() => safe(() => {
+				if (win === w && w.closed) clearSession();
+			}));
+		}
+	});
+	w.addEventListener("unload", w._riffleUnload);
 	const go = () => reload().catch(oops);
-	if (win.document.readyState === "complete") go();
-	else win.addEventListener("load", go, { once: true });
+	if (w.document.readyState === "complete") go();
+	else w.addEventListener("load", go, { once: true });
 }
 
 // The document an about:blank window starts with can be swapped out from under
@@ -2643,6 +2883,7 @@ function paint(w, text) {
 async function reload() {
 	const w = win;
 	if (!w || w.closed) return;
+	if (abortPreview) { safe(abortPreview); abortPreview = null; }
 	paint(w, "Loading…");
 	try {
 		await loadKatex();
@@ -2672,7 +2913,9 @@ async function reload() {
 			collRows = colls.map((c) => ({ id: c.id, name: c.path, n: counts.get(c.id) || 0 }));
 		}
 		allTags = await loadTags();
-		libKeys = await loadLibraryKeys();
+		tagPool = allTags.map((name) => ({ name, _norm: norm(name) }));
+		// libKeys is only ever queried for feed cards ("in library" badge & dedup).
+		libKeys = isFeedMode() ? await loadLibraryKeys() : new Map();
 		await hydrate(cursor);
 	}
 	catch (e) {
@@ -2694,8 +2937,10 @@ async function reload() {
 // The panel's own inputs stop propagation for plain typing, so the card
 // shortcuts below can stay single-letter.
 function build(w) {
+	if (abortPreview) { safe(abortPreview); abortPreview = null; }
 	const doc = ensureCSS(w);
 	if (!doc.body) return;
+	w._riffleDoc = doc;
 	doc.body.replaceChildren();
 
 	const head = el(doc, "div", "head");
@@ -2708,6 +2953,7 @@ function build(w) {
 
 	const closeFeeds = () => {
 		if (!menu) return;
+		if (menu._onClose) safe(menu._onClose);
 		safe(() => doc.removeEventListener("mousedown", menu._onDown, true));
 		menu.remove();
 		menu = null;
@@ -2722,9 +2968,12 @@ function build(w) {
 	// `sift`, where a caller has one, gets first sight of the query: it can drop
 	// rows and hand back what is left of the text to rank them by.
 	const pickMenu = ({ placeholder, rows, sel, empty, onPick, sift, make }) => {
+		// Pre-normalize once per open so typing does not re-normalize thousands
+		// of titles on every keystroke.
+		const indexed = rows.map((r) => ({ ...r, _norm: norm(r.name) }));
 		const find = (q) => {
-			const cut = sift ? sift(q, rows) : { q, rows };
-			const shown = rank(cut.q, cut.rows, (r) => r.name);
+			const cut = sift ? sift(q, indexed) : { q, rows: indexed };
+			const shown = rank(cut.q, cut.rows, (r) => r.name, (r) => r._norm);
 			// A list you can add to: what you typed, offered as its own row when
 			// it is not already one.
 			const extra = make && cut.q.trim() ? make(cut.q.trim()) : null;
@@ -2744,6 +2993,7 @@ function build(w) {
 		// drawn rather than the one you are on — you type to find it anyway.
 		let shown = find("");
 		let at = Math.min(Math.max(0, sel || 0), Math.max(0, shown.length - 1));
+		let inputTimer = null;
 
 		const paint = () => {
 			drop.replaceChildren();
@@ -2766,10 +3016,21 @@ function build(w) {
 			if (on) on.scrollIntoView({ block: "nearest" });
 		};
 
+		const applyFilter = () => {
+			if (inputTimer) { safe(() => w.clearTimeout(inputTimer)); inputTimer = null; }
+			shown = find(input.value);
+			at = 0;
+			paint();
+		};
+		menu._onClose = () => {
+			if (inputTimer) { safe(() => w.clearTimeout(inputTimer)); inputTimer = null; }
+		};
+
 		// The menu goes before the action runs: everything it can do acts on the
 		// window behind it, and one of them rebuilds that window from the body
 		// down, which would strand this one's listener on the document.
 		const choose = () => {
+			if (inputTimer) applyFilter();
 			const r = shown[at];
 			if (!r) return;
 			closeFeeds();
@@ -2781,6 +3042,7 @@ function build(w) {
 			if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); return choose(); }
 			if (e.key === "ArrowDown" || e.key === "ArrowUp") {
 				e.preventDefault(); e.stopPropagation();
+				if (inputTimer) applyFilter();
 				if (!shown.length) return;
 				at = (at + (e.key === "ArrowDown" ? 1 : -1) + shown.length) % shown.length;
 				return paint();
@@ -2788,9 +3050,9 @@ function build(w) {
 			e.stopPropagation(); // ordinary typing stays in the box
 		});
 		input.addEventListener("input", () => {
-			shown = find(input.value);
-			at = 0;
-			paint();
+			if (inputTimer) { safe(() => w.clearTimeout(inputTimer)); inputTimer = null; }
+			if (indexed.length > DEBOUNCE_ROWS) inputTimer = w.setTimeout(applyFilter, DEBOUNCE_MS);
+			else applyFilter();
 		});
 		// Clicking anywhere else dismisses it, the way a menu should.
 		menu._onDown = (e) => {
@@ -3380,13 +3642,30 @@ function build(w) {
 		count.textContent = "";
 	}
 
+	let previewGen = 0;        // monotonic generation for active PDF preview
+	let previewTimer = null;   // debounce timer when flipping rapidly in Pages mode
+	let previewLateTimer = null; // 20s "taking too long" notice timer
+	let previewPdfTask = null; // active pdf.getDocument() loading task
+	let previewDoc = null;     // active PDFDocumentProxy while rendering page 1
+	let previewRenderTask = null; // active page.render() task
+	let previewLastAt = 0;     // last preview request timestamp
+	let cardGen = 0;           // monotonic generation for time-sliced card math
+
+	const cancelPreview = () => {
+		previewGen++;
+		previewAtt = 0;
+		if (previewTimer) { safe(() => w.clearTimeout(previewTimer)); previewTimer = null; }
+		if (previewLateTimer) { safe(() => w.clearTimeout(previewLateTimer)); previewLateTimer = null; }
+		if (previewRenderTask) { safe(() => previewRenderTask.cancel()); previewRenderTask = null; }
+		if (previewPdfTask) { safe(() => previewPdfTask.destroy()); previewPdfTask = null; }
+		if (previewDoc) { safe(() => previewDoc.destroy()); previewDoc = null; }
+	};
+	abortPreview = cancelPreview;
+
 	// Zotero's own reader, drawing the file's first page — the one the item pane
-	// previews with. A card at a time: the reader is torn down before the next
-	// card is drawn, so riffling never carries one along.
-	// The first page, drawn here rather than by the reader. Zotero ships pdf.js
-	// with its reader, so the page can go straight onto a canvas: no frame to
-	// wait on, no reader UI to hide again, and nothing to tear down when the
-	// card changes — a picture costs nothing to keep.
+	// previews with. A card at a time: the previous pdf.js task is cancelled and
+	// destroyed before the next card is drawn, so flipping rapidly in Pages mode
+	// never stacks concurrent renders or full-file reads.
 	// The whole file, for a small one or where ranges are not on offer.
 	async function readWhole(path) {
 		if (typeof IOUtils !== "undefined") return IOUtils.read(path);
@@ -3400,47 +3679,74 @@ function build(w) {
 	// read from disk of that much. The opening bytes go in as the transport's
 	// own initial data, and it is told the stream is done, or pdf.js waits for
 	// more to arrive by itself and nothing ever draws.
-	async function rangeSource(pdf, path, length) {
+	async function rangeSource(pdf, path, length, stale) {
 		const head = await IOUtils.read(path, { offset: 0, maxBytes: Math.min(length, 65536) });
+		if (stale()) return null;
 		const source = new pdf.PDFDataRangeTransport(length, head, true);
 		source.requestDataRange = (begin, end) => {
+			if (stale()) { safe(() => source.abort()); return; }
 			IOUtils.read(path, { offset: begin, maxBytes: end - begin })
-				.then((bytes) => source.onDataRange(begin, bytes))
+				.then((bytes) => {
+					if (stale()) safe(() => source.abort());
+					else source.onDataRange(begin, bytes);
+				})
 				.catch((e) => { oops(e); safe(() => source.abort()); });
 		};
 		return source;
 	}
 
 	// Ranges are an optimisation, so they are never the reason a page fails to
-	// appear: if one does not answer quickly the file is read whole instead.
-	const wholeDoc = async (pdf, path) => pdf.getDocument({
-		data: await readWhole(path), isEvalSupported: false,
-	}).promise;
+	// appear: if one does not answer quickly the file is read whole instead —
+	// up to WHOLE_PDF_CAP, so a huge scanned PDF can never OOM Zotero.
+	async function wholeDoc(pdf, path, size, stale) {
+		if (!canReadWholePDF(size)) {
+			throw new Error("the file is too large (" + Math.round(size / (1024 * 1024)) + " MB) for a full read");
+		}
+		if (stale()) return null;
+		const data = await readWhole(path);
+		if (stale()) return null;
+		const task = pdf.getDocument({ data, isEvalSupported: false });
+		previewPdfTask = task;
+		try {
+			const file = await task.promise;
+			if (stale()) { safe(() => file.destroy()); return null; }
+			return file;
+		}
+		finally { if (previewPdfTask === task) previewPdfTask = null; }
+	}
 
-	async function openDoc(pdf, path, size) {
-		const whole = async () => ({ file: await wholeDoc(pdf, path), ranged: false });
+	async function openDoc(pdf, path, size, stale) {
+		const whole = async () => {
+			const file = await wholeDoc(pdf, path, size, stale);
+			return file ? { file, ranged: false } : null;
+		};
 		if (!(size > 256 * 1024) || typeof IOUtils === "undefined") return whole();
-		const task = pdf.getDocument({
-			range: await rangeSource(pdf, path, size), isEvalSupported: false,
-		});
+		const range = await rangeSource(pdf, path, size, stale);
+		if (!range || stale()) return null;
+		const task = pdf.getDocument({ range, isEvalSupported: false });
+		previewPdfTask = task;
 		let timer = null;
 		try {
-			return {
-				file: await Promise.race([
-					task.promise,
-					new Promise((_, no) => {
-						timer = w.setTimeout(() => no(new Error("ranged read timed out")), 6000);
-					}),
-				]),
-				ranged: true,
-			};
+			const file = await Promise.race([
+				task.promise,
+				new Promise((_, no) => {
+					timer = w.setTimeout(() => no(new Error("ranged read timed out")), 6000);
+				}),
+			]);
+			if (stale()) { safe(() => file.destroy()); return null; }
+			return { file, ranged: true };
 		}
 		catch (e) {
-			oops(e);
 			safe(() => task.destroy());
+			if (previewPdfTask === task) previewPdfTask = null;
+			if (stale()) return null;
+			oops(e);
 			return whole();
 		}
-		finally { if (timer) w.clearTimeout(timer); }
+		finally {
+			if (timer) w.clearTimeout(timer);
+			if (previewPdfTask === task) previewPdfTask = null;
+		}
 	}
 
 	// Did anything actually land on it? pdf.js swallows an error inside a
@@ -3450,7 +3756,9 @@ function build(w) {
 	// pixel: one downscale and one readback, whatever the page's size, and ink
 	// anywhere on the page survives being averaged into a 128th of it.
 	const hasInk = (canvas) => safe(() => {
-		const small = doc.createElement("canvas");
+		const d = canvas.ownerDocument;
+		if (!d) return true;
+		const small = d.createElement("canvas");
 		small.width = small.height = 128;
 		const c = small.getContext("2d", { willReadFrequently: true });
 		c.drawImage(canvas, 0, 0, 128, 128);
@@ -3463,15 +3771,24 @@ function build(w) {
 	// not evidence of a blank page, and retrying for ever would be worse.
 	}, true);
 
-	async function renderPage(att, canvas, width) {
+	async function renderPage(att, canvas, width, gen) {
+		const stale = () => gen !== previewGen || !win || win.closed || w.closed || !canvas.isConnected;
+		if (stale()) return false;
 		const path = await att.getFilePathAsync();
+		if (stale()) return false;
 		if (!path) throw new Error("the file has not been downloaded");
 		const pdf = await loadPDFJS();
+		if (stale()) return false;
 		const size = typeof IOUtils !== "undefined"
-			&& await IOUtils.stat(path).then((st) => st.size).catch(() => 0);
+			? await IOUtils.stat(path).then((st) => st.size).catch(() => 0)
+			: 0;
+		if (stale()) return false;
 		const paint = async (file) => {
+			if (!file || stale()) { if (file) safe(() => file.destroy()); return false; }
+			previewDoc = file;
 			try {
 				const page = await file.getPage(1);
+				if (stale()) return false;
 				const unit = page.getViewport({ scale: 1 });
 				// Fit the card's column, then draw at the screen's own resolution
 				// so the type is as sharp as the rest of the card.
@@ -3479,23 +3796,35 @@ function build(w) {
 				const view = page.getViewport({ scale: Math.max(0.2, Math.min(6, scale)) });
 				canvas.width = Math.round(view.width);
 				canvas.height = Math.round(view.height);
-				await page.render({ canvasContext: canvas.getContext("2d"), viewport: view }).promise;
+				const rt = page.render({ canvasContext: canvas.getContext("2d"), viewport: view });
+				previewRenderTask = rt;
+				try { await rt.promise; }
+				finally { if (previewRenderTask === rt) previewRenderTask = null; }
+				return !stale();
 			}
-			finally { safe(() => file.destroy()); }
+			finally {
+				if (previewDoc === file) previewDoc = null;
+				safe(() => file.destroy());
+			}
 		};
 
-		const got = await openDoc(pdf, path, size);
-		await paint(got.file);
-		if (hasInk(canvas)) return;
+		const got = await openDoc(pdf, path, size, stale);
+		if (!got || stale()) return false;
+		if (!(await paint(got.file)) || stale()) return false;
+		if (hasInk(canvas)) return true;
 		// Nothing drew. Reading in pieces is the only thing the attempt did that
 		// reading the file whole does not, so that is the thing to take away
-		// before giving up — and a second blank is worth saying out loud rather
-		// than leaving a white rectangle that looks like a blank page.
-		if (got.ranged) {
-			await paint(await wholeDoc(pdf, path));
-			if (hasInk(canvas)) return;
+		// before giving up — provided the file fits within WHOLE_PDF_CAP.
+		if (got.ranged && canReadWholePDF(size)) {
+			const file = await wholeDoc(pdf, path, size, stale);
+			if (!file || stale()) return false;
+			if (!(await paint(file)) || stale()) return false;
+			if (hasInk(canvas)) return true;
 		}
-		throw new Error("the page drew blank");
+		if (stale()) return false;
+		throw new Error(got.ranged && !canReadWholePDF(size)
+			? "the page drew blank (file too large for a full read)"
+			: "the page drew blank");
 	}
 
 	function previewNode(att) {
@@ -3503,33 +3832,55 @@ function build(w) {
 		const note = el(doc, "div", "abs empty", "Drawing the first page…");
 		const canvas = doc.createElement("canvas");
 		box.append(canvas, note);
+		const gen = previewGen;
 		const mine = att.id;
-		// A page that never arrives should stop saying it is on its way: pdf.js
-		// can be waiting on something of its own, and "Drawing…" for ever reads
-		// as a plugin that has hung rather than a file that will not open.
-		const late = w.setTimeout(() => {
-			if (previewAtt === mine && !box.classList.contains("ready")) {
-				note.textContent = "This page is taking too long — o opens the file.";
-			}
-		}, 20000);
-		// Not inside safe(): a failure here is what the box is for, and it says
-		// so on the card rather than only in the error console.
-		renderPage(att, canvas, Math.max(320, cardBox.clientWidth - 60)).then(() => {
-			if (previewAtt === mine) box.classList.add("ready");
-		}).catch((e) => {
-			oops(e);
-			const why = (e && e.message) || String(e);
-			// A page that drew nothing is not an error you can act on, and the
-			// white rectangle it leaves looks exactly like a blank first page.
-			// Say which it is.
-			note.textContent = why === "the page drew blank"
-				? "This page came out blank, twice — o opens the file."
-				: "Could not draw the page: " + why;
-		}).then(() => w.clearTimeout(late));
+		const width = Math.max(320, cardBox.clientWidth - 60);
+		const start = () => {
+			previewTimer = null;
+			if (gen !== previewGen || !box.isConnected) return;
+			// A page that never arrives should stop saying it is on its way: pdf.js
+			// can be waiting on something of its own, and "Drawing…" for ever reads
+			// as a plugin that has hung rather than a file that will not open.
+			const late = w.setTimeout(() => {
+				if (gen === previewGen && previewAtt === mine && !box.classList.contains("ready")) {
+					note.textContent = "This page is taking too long — o opens the file.";
+				}
+			}, 20000);
+			previewLateTimer = late;
+			// Not inside safe(): a failure here is what the box is for, and it says
+			// so on the card rather than only in the error console.
+			renderPage(att, canvas, width, gen).then((drawn) => {
+				if (drawn && gen === previewGen && previewAtt === mine) box.classList.add("ready");
+			}).catch((e) => {
+				// A card turned away while pdf.js was mid-flight cancels its task;
+				// that is normal, not an error to report or paint onto a dead card.
+				if (gen !== previewGen || !box.isConnected) return;
+				oops(e);
+				const why = (e && e.message) || String(e);
+				// A page that drew nothing is not an error you can act on, and the
+				// white rectangle it leaves looks exactly like a blank first page.
+				// Say which it is.
+				note.textContent = why === "the page drew blank"
+					? "This page came out blank, twice — o opens the file."
+					: "Could not draw the page: " + why;
+			}).then(() => {
+				w.clearTimeout(late);
+				if (previewLateTimer === late) previewLateTimer = null;
+			});
+		};
+		// Start immediately on first open or calm reading; debounce slightly when
+		// holding an arrow key through Pages mode so intermediate PDFs never start.
+		const now = Date.now();
+		const rapid = now - previewLastAt < PREVIEW_RAPID_MS;
+		previewLastAt = now;
+		if (rapid) previewTimer = w.setTimeout(start, PREVIEW_DEBOUNCE_MS);
+		else start();
 		return box;
 	}
 
 	function draw() {
+		cancelPreview();
+		const gen = ++cardGen;
 		// A panel you opened belongs to the card you opened it on, so a new card
 		// takes it away. The one N keeps open belongs to the card itself — and
 		// the same card is drawn twice, since the file it has is looked for in
@@ -3633,7 +3984,8 @@ function build(w) {
 		const wantPage = previewAll ? !previewing : previewing;
 		previewAtt = (att && (wantPage || !body)) ? att.id : 0;
 		if (previewAtt) cardBox.append(previewNode(att));
-		else if (body) cardBox.append(abstractNode(doc, body, item.getField("url")));
+		else if (body) cardBox.append(abstractNode(doc, body, item.getField("url"),
+			() => gen === cardGen, paintFade));
 		else if (att === undefined) cardBox.append(el(doc, "div", "abs empty", "Looking for a file…"));
 		else if (isFeedMode()) {
 			cardBox.append(el(doc, "div", "abs empty", "No abstract."),
@@ -3811,7 +4163,7 @@ function build(w) {
 		cache.delete(item.id);
 		render();
 		guard(trashItem(item).then((back) => {
-			undoStack.push({
+			pushUndo(undoStack, {
 				id: item.id,
 				at,
 				// Says so rather than being guessed at from the shape: a trash
@@ -3864,7 +4216,7 @@ function build(w) {
 		// Nothing to undo about a skip, but it still takes a place on the stack:
 		// without one, u would un-read an older item while stepping back to this
 		// card. toggleRead(false) on an item that was never read is a no-op.
-		undoStack.push({ id: item.id, skip: true });
+		pushUndo(undoStack, { id: item.id, skip: true });
 		skipped++;
 		stat.skipped++;
 		statTick();
@@ -4111,7 +4463,7 @@ function build(w) {
 				if (!back.length) return;
 				stat.kept++;
 				statTick();
-				undoStack.push({
+				pushUndo(undoStack, {
 					id: card.id,
 					at: kind === "move" && c ? at : undefined,
 					// Everything but a move leaves the card where it is, so
@@ -4327,8 +4679,10 @@ function build(w) {
 			if (on) on.scrollIntoView({ block: "nearest" });
 		};
 
+		let cTimer = null;
 		const filter = () => {
-			shown = rank(cIn.value, ordered, (c) => c.path);
+			if (cTimer) { safe(() => w.clearTimeout(cTimer)); cTimer = null; }
+			shown = rank(cIn.value, ordered, (c) => c.path, (c) => c._norm);
 			sel = 0;
 			paintDrop();
 		};
@@ -4408,11 +4762,15 @@ function build(w) {
 			});
 		};
 
+		let tTimer = null;
 		const paintTagDrop = () => {
+			if (tTimer) { safe(() => w.clearTimeout(tTimer)); tTimer = null; }
 			tDrop.replaceChildren();
 			const { partial } = splitTags(tIn.value);
 			if (!partial) { tDrop.style.display = "none"; return; }
-			tShown = rank(partial, allTags.filter((t) => !tags.includes(t)));
+			const taken = new Set(tags);
+			tShown = rank(partial, tagPool.filter((t) => !taken.has(t.name)),
+				(t) => t.name, (t) => t._norm).map((t) => t.name);
 			if (!tShown.length) { tDrop.style.display = "none"; return; }
 			tDrop.style.display = "";
 			tShown.forEach((name, i) => {
@@ -4459,6 +4817,7 @@ function build(w) {
 		// words as they stand, which is how you make a tag that merely looks
 		// like one you already have.
 		const takeTag = (literal) => {
+			if (tTimer) paintTagDrop();
 			const { done, partial } = splitTags(tIn.value);
 			for (const t of done) if (!tags.includes(t)) tags.push(t);
 			const pick = (!literal && tShown[tSel]) || partial;
@@ -4502,7 +4861,9 @@ function build(w) {
 
 		const onNote = () => (writing ? null : notes[nSel] || null);
 
+		let noteGen = 0;
 		const paintNotes = () => {
+			const gen = ++noteGen;
 			const on = onNote();
 			nHead.style.display = notes.length || !writing ? "" : "none";
 			nBody.style.display = writing ? "none" : "";
@@ -4519,11 +4880,15 @@ function build(w) {
 				// note are usually pasted figures — this is a place to find the
 				// note again, not a second note editor.
 				const frag = sanitizedFragment(doc, safe(() => on.getNote(), "") || "");
+				const batch = w && w.requestAnimationFrame ? { count: 0, deferred: [] } : null;
 				// Read here the way it reads in Zotero: its editor stores maths
 				// as $…$ inside a span or pre of class "math", and the cards
 				// already know how to set that.
-				if (frag) safe(() => { markClassMath(frag); typesetInto(doc, frag); });
+				if (frag) safe(() => { markClassMath(frag); typesetInto(doc, frag, batch); });
 				nBody.replaceChildren(frag || doc.createTextNode(""));
+				if (batch && batch.deferred.length) {
+					flushMath(w, nBody, batch.deferred, () => gen === noteGen);
+				}
 				nBody.scrollTop = 0;
 			}
 			else if (notes.length) nHead.textContent = "New note";
@@ -4636,6 +5001,9 @@ function build(w) {
 
 		const closePanel = () => {
 			if (!panel) return;
+			noteGen++;
+			if (cTimer) { safe(() => w.clearTimeout(cTimer)); cTimer = null; }
+			if (tTimer) { safe(() => w.clearTimeout(tTimer)); tTimer = null; }
 			shutPanel = null;
 			followID = null;
 			panel.remove();
@@ -4645,6 +5013,7 @@ function build(w) {
 		};
 
 		function commit() {
+			if (cTimer) filter();
 			const c = job.pick ? chosen() : null;
 			if (job.pick && !c) return flash("Pick a collection first");
 			const rest = splitTags(tIn.value);
@@ -4674,7 +5043,7 @@ function build(w) {
 				// Tab takes the row you are on with you: the highlighted
 				// collection, or the tag you are part-way through typing. Only an
 				// empty tag box means you are done here and want the note.
-				if (stage === 0) takeCollection();
+				if (stage === 0) { if (cTimer) filter(); takeCollection(); }
 				if (stage === 1 && tIn.value.trim()) return takeTag();
 				return setStage(stage + 1);
 			}
@@ -4718,14 +5087,18 @@ function build(w) {
 				const d = e.key === "ArrowDown" ? 1 : -1;
 				if (stage === 0) {
 					e.preventDefault(); e.stopPropagation();
+					if (cTimer) filter();
 					if (!shown.length) return;
 					sel = (sel + d + shown.length) % shown.length;
 					return paintDrop();
 				}
-				if (stage === 1 && tShown.length) {
-					e.preventDefault(); e.stopPropagation();
-					tSel = (tSel + d + tShown.length) % tShown.length;
-					return paintTagDrop();
+				if (stage === 1) {
+					if (tTimer) paintTagDrop();
+					if (tShown.length) {
+						e.preventDefault(); e.stopPropagation();
+						tSel = (tSel + d + tShown.length) % tShown.length;
+						return paintTagDrop();
+					}
 				}
 				if (stage === 2 && (notes.length || job.browse || noteAll)
 					&& (!writing || (d < 0 && !nIn.selectionStart && !nIn.selectionEnd))) {
@@ -4754,15 +5127,21 @@ function build(w) {
 		};
 
 		panel.addEventListener("keydown", panelKeys);
-		cIn.addEventListener("input", filter);
+		cIn.addEventListener("input", () => {
+			if (cTimer) { safe(() => w.clearTimeout(cTimer)); cTimer = null; }
+			if (ordered.length > DEBOUNCE_ROWS) cTimer = w.setTimeout(filter, DEBOUNCE_MS);
+			else filter();
+		});
 		// panelHints too: at this row the hint names what Enter will do with what
 		// is in the box, and that changes with every keystroke.
 		tIn.addEventListener("input", () => {
 			tSel = 0;
 			armed = -1;
 			paintChips();
-			paintTagDrop();
 			panelHints();
+			if (tTimer) { safe(() => w.clearTimeout(tTimer)); tTimer = null; }
+			if (tagPool.length > DEBOUNCE_ROWS) tTimer = w.setTimeout(paintTagDrop, DEBOUNCE_MS);
+			else paintTagDrop();
 		});
 
 		shutPanel = closePanel;
@@ -5115,13 +5494,8 @@ function shutdown() {
 		for (const w of Zotero.getMainWindows()) { removeButton(w); removeSpaceKey(w); }
 	});
 	if (win && !win.closed) { safe(() => saveState(win)); safe(() => win.close()); }
-	win = null;
-	ids = [];
-	cache.clear();
-	colls = [];
-	allTags = [];
-	undoStack = [];
-	deckTitles = null;
+	clearSession();
+	katexCache.clear();
 }
 
 function install() {}
@@ -5131,8 +5505,9 @@ function uninstall() {}
 if (typeof module !== "undefined") {
 	module.exports = { score, rank, deLatex, splitAbstract, authorLine, shortDate,
 		splitTags, splitMath, typography, paragraphs, abstractNode, unparse, unparserError, splitLinks, looksMarkup,
-		looksLikeMath, normalizeColor, normalizeTex, refKeys, markClassMath, foldLibraryRows,
+		looksLikeMath, fitsAsMath, normalizeColor, normalizeTex, refKeys, markClassMath, foldLibraryRows,
 		heldPhrase, oldFate, importerCut, imgMath, fmtSpan, summaryLine, deckLine, seenLine, randomAhead,
 		prefOn, copyChoices, makeKey, eatsTail, deckRows, isDeckHere, deckSift, deckKind, parseGroups, writeGroups, toggleGroup, linkKey, indexEntry, rereadSet, setReread,
-		noteHTML, inlineNote, bankTime, endSitting, stat, statReset };
+		noteHTML, inlineNote, bankTime, endSitting, stat, statReset,
+		makeLRU, canReadWholePDF, pushUndo, chunked, runPool };
 }

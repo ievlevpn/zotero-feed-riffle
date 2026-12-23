@@ -781,3 +781,65 @@ const rows = deckRows(true, FEEDS, COLS);
 assert.ok(isDeckHere(rows[1], true, 7), "the feed you are on");
 assert.ok(!isDeckHere(rows[2], true, 7), "a collection with the same id is not");
 assert.ok(isDeckHere(rows[2], false, 7), "and it is, on a collection deck");
+
+// --- caps and bounded helpers ----------------------------------------------
+const { fitsAsMath, makeLRU, canReadWholePDF, pushUndo, chunked, runPool } = require("./bootstrap.js");
+
+// Plain formulas stop at MATH_CAP; display environments get room for multi-line
+// alignments but still cap out so malformed multi-page blocks cannot stall KaTeX.
+assert.ok(fitsAsMath("x^2 + y^2 = 1"), "normal inline formula fits");
+assert.ok(!fitsAsMath("x".repeat(401)), "runaway inline delimiter is rejected");
+assert.ok(fitsAsMath("\\begin{align*}" + "a=b\\\\".repeat(100) + "\\end{align*}"),
+	"multi-line display environment fits up to ENV_MATH_CAP");
+assert.ok(!fitsAsMath("\\begin{align*}" + "a".repeat(4000) + "\\end{align*}"),
+	"overlong environment is capped");
+
+// Bounded LRU cache: promotes hits and evicts the least recently used entry.
+const lru = makeLRU(2);
+lru.set("a", 1);
+lru.set("b", 2);
+assert.strictEqual(lru.get("a"), 1, "hit returns value and refreshes recency");
+lru.set("c", 3);
+assert.strictEqual(lru.size, 2);
+assert.strictEqual(lru.get("b"), undefined, "least-recently-used entry evicted");
+assert.strictEqual(lru.get("a"), 1, "refreshed entry kept");
+assert.strictEqual(lru.get("c"), 3);
+lru.clear();
+assert.strictEqual(lru.size, 0);
+
+// Whole-PDF RAM fallback cap (40 MB).
+assert.ok(canReadWholePDF(0), "unknown size falls through");
+assert.ok(canReadWholePDF(40 * 1024 * 1024), "40 MB inclusive allowed");
+assert.ok(!canReadWholePDF(40 * 1024 * 1024 + 1), "over 40 MB skips full-file RAM read");
+
+// Undo stack cap drops the oldest entries first.
+const ustack = [];
+for (let i = 0; i < 5; i++) pushUndo(ustack, i, 3);
+assert.deepStrictEqual(ustack, [2, 3, 4], "oldest entries dropped past cap");
+
+// Pre-normalized rank key matches plain rank without re-normalizing.
+const prepped = cs.map((c) => ({ ...c, _norm: c.path.toLowerCase() }));
+assert.deepStrictEqual(
+	rank("rough", prepped, (c) => c.path, (c) => c._norm).map((c) => c.path),
+	rank("rough", cs, (c) => c.path).map((c) => c.path),
+	"pre-normalized rank agrees with plain rank");
+
+// Fixed-size chunking for SQL reads and DB transactions.
+assert.deepStrictEqual(chunked([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
+assert.deepStrictEqual(chunked([], 5), []);
+
+// Bounded-concurrency pool for refreshing feeds.
+(async () => {
+	let active = 0, peak = 0;
+	const done = [];
+	await runPool([1, 2, 3, 4, 5, 6, 7, 8, 9], 4, async (x) => {
+		active++;
+		if (active > peak) peak = active;
+		await new Promise((r) => setTimeout(r, 5));
+		done.push(x);
+		active--;
+	});
+	assert.ok(peak <= 4 && peak >= 2, "concurrency bounded to limit (peak=" + peak + ")");
+	assert.deepStrictEqual(done.slice().sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8, 9],
+		"every item ran");
+})().catch((e) => { console.error(e); process.exit(1); });
